@@ -1,0 +1,148 @@
+name: Claude Code
+
+# Adapted from hapticore's .github/workflows/claude.yml for a pip-installed
+# package. Mention @claude in an issue or PR comment, or in the title or body of
+# a new issue. Claude works on a runner set up like CI and reports back in a
+# comment. On an issue, it pushes a claude/issue-<N>-... branch and opens a draft
+# PR with its own description (per AGENTS.md). On an open PR, it pushes to that
+# PR's branch. The action rejects users without write access; the `if` below
+# just avoids runner time on their comments.
+
+on:
+  issue_comment:
+    types: [created]
+  pull_request_review_comment:
+    types: [created]
+  issues:
+    types: [opened]
+
+jobs:
+  claude:
+    if: >-
+      (github.event_name == 'issues'
+        && (contains(github.event.issue.body, '@claude') || contains(github.event.issue.title, '@claude'))
+        && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association))
+      ||
+      (github.event_name != 'issues'
+        && contains(github.event.comment.body, '@claude')
+        && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association))
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      id-token: write   # required for the action's default GitHub App authentication
+      actions: read     # lets Claude read CI results on PRs
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      # Same environment as the tests workflow and copilot-setup-steps.yml.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install the package and its test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      # Pitt's managed settings require Claude Code's Bash sandbox, which needs
+      # bubblewrap and socat on Linux. Keep in sync with claude-review.yml.
+      # Under that policy Claude Code ignores sandbox allowances in the repo's
+      # .claude/settings.json; the ones that matter are in the settings input below.
+      - name: Install Claude Code sandbox dependencies
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap socat
+
+      # allowAllUnixSockets (in the action's settings below) lets sandboxed
+      # commands reach any Unix socket on the runner. Docker's socket is
+      # root-equivalent and this job doesn't use Docker, so stop it, then fail
+      # the job if the socket still answers.
+      - name: Stop Docker (required before allowAllUnixSockets)
+        run: |
+          sudo systemctl stop docker.socket docker.service || true
+          if curl --silent --max-time 5 --unix-socket /var/run/docker.sock http://localhost/_ping > /dev/null 2>&1; then
+            echo "::error::Docker still answers on /var/run/docker.sock; refusing to start Claude with allowAllUnixSockets."
+            exit 1
+          fi
+          echo "Docker socket is not reachable."
+
+      - id: claude
+        uses: anthropics/claude-code-action@v1
+        with:
+          # From `claude setup-token`, run while signed in to the Pitt Research org.
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # Commit through GitHub's API instead of `git push` in Bash: the Bash
+          # sandbox's network proxy refuses github.com under Pitt's policy.
+          use_commit_signing: true
+          claude_args: >-
+            --model sonnet
+            --advisor opus
+            --allowedTools "Bash(pytest *),Bash(python -m pytest *),Bash(gh pr create *),Bash(gh pr list *),Bash(gh pr view *)"
+          # allowAllUnixSockets: applying the sandbox's seccomp filter needs a
+          # nested user namespace, which Ubuntu 26.04's bwrap-userns-restrict
+          # AppArmor profile denies (anthropics/claude-code#101946), so without
+          # it every sandboxed command fails. allowWrite: pytest's tmp_path lives
+          # under /tmp. `gh pr` runs outside the sandbox because it needs GitHub.
+          # These must be passed here: under Pitt's admin-required sandbox, Claude
+          # Code ignores a repository's allowWrite and excludedCommands entries.
+          settings: |
+            {
+              "sandbox": {
+                "network": {"allowAllUnixSockets": true},
+                "filesystem": {"allowWrite": ["/tmp"]},
+                "excludedCommands": ["gh pr *"]
+              }
+            }
+
+      # Lists any tool calls the run refused, so a run that quietly did nothing
+      # explains itself. It warns rather than fails, since Claude sometimes tries
+      # a refused tool and recovers.
+      - name: Report refused tool calls
+        if: always()
+        env:
+          EXEC_FILE: ${{ steps.claude.outputs.execution_file }}
+        run: |
+          if [ -z "$EXEC_FILE" ] || [ ! -f "$EXEC_FILE" ]; then
+            echo "No execution log, so Claude didn't run; see the Claude step's log."
+            exit 0
+          fi
+          denials=$(python3 - "$EXEC_FILE" 2>/dev/null <<'PY' || true
+          import json, re, sys
+          text = open(sys.argv[1]).read()
+          try:
+              data = json.loads(text)
+          except ValueError:  # one JSON object per line
+              data = [json.loads(l) for l in text.splitlines() if l.strip()[:1] in "{["]
+          def results(x):
+              if isinstance(x, dict):
+                  if x.get("type") == "result":
+                      yield x
+                  for v in x.values():
+                      yield from results(v)
+              elif isinstance(x, list):
+                  for v in x:
+                      yield from results(v)
+          for r in results(data):
+              for d in r.get("permission_denials") or []:
+                  # Name the tool, and for a shell command only its first words with
+                  # any VAR=value prefixes dropped. The logs are public; full inputs
+                  # could carry secrets or bodies.
+                  name = d.get("tool_name")
+                  cmd = (d.get("tool_input") or {}).get("command") if name == "Bash" else None
+                  if cmd:
+                      words = [w for w in str(cmd).split() if not re.match(r"^[A-Za-z_]\w*=", w)]
+                      print(f"Bash: {' '.join(words[:3])} ...")
+                  else:
+                      print(name)
+          PY
+          )
+          if [ -n "$denials" ]; then
+            echo "::warning::Claude's run refused these tool calls:"
+            echo "$denials"
+          else
+            echo "No tool calls were refused."
+          fi
