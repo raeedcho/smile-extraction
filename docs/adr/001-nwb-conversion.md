@@ -37,7 +37,7 @@ A check of `Prez_2022-07-22_cst-rtt.mat` (367 trials, one block) found:
 ### Clock
 
 4. **Within a block:**
-   - Trial k starts at `phasespaceFrame_k / frequency − startTime_k`.
+   - Trial k starts at `phasespaceFrame_k / frequency − startTime_k / 1000` seconds, with `frequency` in Hz and SMILE's `startTime_k` in milliseconds.
    - Events and samples are placed relative to that start at 1 ms resolution, from `stateTransitions` frames and Phasespace sample times.
    - Placing a trial is good to one Phasespace frame, about 8 ms.
 5. **Across blocks:**

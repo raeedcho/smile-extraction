@@ -75,6 +75,8 @@ jobs:
         with:
           # From `claude setup-token`, run while signed in to the Pitt Research org.
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          additional_permissions: |
+            actions: read
           # Commit through GitHub's API instead of `git push` in Bash: the Bash
           # sandbox's network proxy refuses github.com under Pitt's policy.
           use_commit_signing: true
@@ -134,8 +136,7 @@ jobs:
                   name = d.get("tool_name")
                   cmd = (d.get("tool_input") or {}).get("command") if name == "Bash" else None
                   if cmd:
-                      words = [w for w in str(cmd).split() if not re.match(r"^[A-Za-z_]\w*=", w)]
-                      print(f"Bash: {' '.join(words[:3])} ...")
+                      print("Bash: command arguments omitted")
                   else:
                       print(name)
           PY
